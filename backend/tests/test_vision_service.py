@@ -1,0 +1,161 @@
+from app.models import BBox, PhotoMeta
+from app.services.vision_service import _extract_interaction_text, build_prompt, parse_ai_items, parse_number
+
+
+def _photos() -> list[PhotoMeta]:
+    return [
+        PhotoMeta(photo_id="a" * 32, photo_index=1, filename="booth1.jpg", width=800, height=600, url="/u/1"),
+        PhotoMeta(photo_id="b" * 32, photo_index=2, filename="booth2.jpg", width=800, height=600, url="/u/2"),
+    ]
+
+
+def test_parse_number_messy_strings():
+    assert parse_number("¥12.50") == 12.5
+    assert parse_number("24个/箱") == 24.0
+    assert parse_number("1,200 pcs") == 1200.0
+    assert parse_number("0.085m³") == 0.085
+    assert parse_number("无") is None
+
+
+def test_parse_gemini_fenced_json_picks_primary_centered_item():
+    raw = """
+好的，已为你识别照片中的商品信息：
+```json
+{
+  "items": [
+    {
+      "photo_index": 1,
+      "item_no": "EDGE-01",
+      "pcs_per_ctn": 96,
+      "price": 4.2,
+      "box_2d": [200, 10, 550, 180]
+    },
+    {
+      "photo_index": 1,
+      "item_no": "XM-01",
+      "size": "30*20*15cm",
+      "ctns": "5箱",
+      "pcs_per_ctn": "24pcs",
+      "price": "￥12.80",
+      "cbm": "0.045",
+      "box_2d": [150, 250, 600, 750]
+    }
+  ]
+}
+```
+"""
+    items, warnings = parse_ai_items(raw, _photos())
+    assert warnings == []
+    assert len(items) == 1
+    assert items[0]["photo_id"] == "a" * 32
+    assert items[0]["item_no"] == "XM-01"
+    assert items[0]["ctns"] == 5.0
+    assert items[0]["pcs_per_ctn"] == 24.0
+    assert items[0]["price"] == 12.8
+    assert items[0]["unit"] == "pcs"
+    assert items[0]["bbox"] == BBox(x1=250, y1=150, x2=750, y2=600)
+
+
+def test_parse_single_object_response():
+    raw = """
+{
+  "photo_index": 1,
+  "item_no": "M26-1",
+  "ctns": 2,
+  "pcs_per_ctn": 48,
+  "price": null,
+  "box_2d": [120, 220, 620, 780]
+}
+"""
+    items, warnings = parse_ai_items(raw, _photos())
+    assert warnings == []
+    assert len(items) == 1
+    assert items[0]["item_no"] == "M26-1"
+    assert items[0]["ctns"] == 2.0
+    assert items[0]["price"] is None
+
+
+def test_parse_chatgpt_xy_array_format():
+    raw = """
+[
+  {
+    "photo_index": 2,
+    "item_no": "CG-99",
+    "ctns": 3,
+    "pcs_per_ctn": 36,
+    "price": 8.2,
+    "bbox": {"x1": 100, "y1": 200, "x2": 500, "y2": 700}
+  }
+]
+"""
+    items, warnings = parse_ai_items(raw, _photos())
+    assert warnings == []
+    assert len(items) == 1
+    assert items[0]["photo_id"] == "b" * 32
+    assert items[0]["price"] == 8.2
+    assert items[0]["bbox"].x1 <= 100 and items[0]["bbox"].x2 >= 500
+
+
+def test_build_prompt_targets():
+    photos = _photos()
+    p_gem = build_prompt(photos, target="gemini")
+    p_single = build_prompt([photos[0]], target="gemini", single_object=True)
+    p_gpt = build_prompt(photos, target="chatgpt")
+    assert "box_2d" in p_gem
+    assert "text_box_2d" in p_gem
+    assert '"items"' in p_gem
+    assert '"items"' not in p_single
+    assert "bbox" in p_gpt
+    assert "图1: booth1.jpg" in p_gem
+
+
+def test_zero_hallucination_normalization_and_sorting():
+    raw = """
+{
+  "items": [
+    {
+      "photo_index": 2,
+      "item_no": "m26 - 14",
+      "ctns": 2,
+      "pcs_per_ctn": 36,
+      "price": 0,
+      "cbm": 0,
+      "weight": 0,
+      "box_2d": [200, 300, 550, 700],
+      "text_box_2d": [580, 320, 740, 680],
+      "raw_label": "2x36pcs m26-14"
+    },
+    {
+      "photo_index": 1,
+      "item_no": "m26-1",
+      "ctns": 2,
+      "pcs_per_ctn": 48,
+      "box_2d": [200, 250, 550, 750]
+    }
+  ]
+}
+"""
+    items, warnings = parse_ai_items(raw, _photos())
+    assert warnings == []
+    # Sorted by photo_index asc
+    assert [(i["photo_index"], i["item_no"]) for i in items] == [
+        (1, "M26-1"),
+        (2, "M26-14"),
+    ]
+    assert items[1]["price"] is None
+    assert items[1]["cbm"] is None
+    assert items[1]["weight"] is None
+    assert items[1]["text_bbox"] == BBox(x1=320, y1=580, x2=680, y2=740)
+    assert items[1]["raw_label"] == "2x36pcs m26-14"
+
+
+def test_extract_interaction_text():
+    payload = {
+        "id": "v1_test",
+        "status": "completed",
+        "steps": [
+            {"type": "thought", "summary": [{"type": "text", "text": "thinking"}]},
+            {"type": "model_output", "content": [{"type": "text", "text": '{"items": []}'}]},
+        ],
+    }
+    assert _extract_interaction_text(payload) == '{"items": []}'

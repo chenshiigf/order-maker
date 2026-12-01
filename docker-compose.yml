@@ -1,0 +1,15 @@
+services:
+  auto-quote-excel:
+    build: .
+    container_name: auto-quote-excel
+    ports:
+      # 宿主机端口:容器内端口（浏览器访问 http://localhost:8000）
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      # 将宿主机 ./templates 目录挂载进容器：
+      # 把公司/买家常用 .xlsx 模板丢进这个文件夹，网页端刷新即可直接选用，无需重新打包镜像
+      - ./templates:/app/templates
+    restart: unless-stopped

@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     mock_ai: bool = False
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.8-flash"
+    gemini_base_url: str = "https://generativelanguage.googleapis.com"
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4o-mini"

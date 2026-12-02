@@ -372,7 +372,8 @@ async def recognize_photo_via_api(
 
     if settings.gemini_api_key:
         prompt = build_prompt([photo], target="gemini", single_object=True)
-        url = "https://generativelanguage.googleapis.com/v1beta/interactions"
+        base_url = (settings.gemini_base_url or "https://generativelanguage.googleapis.com").strip().rstrip("/")
+        url = f"{base_url}/v1beta/interactions"
         body = {
             "model": settings.gemini_model,
             "store": False,
@@ -390,8 +391,14 @@ async def recognize_photo_via_api(
             "x-goog-api-key": settings.gemini_api_key,
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=90.0) as client:
-            resp = await client.post(url, headers=headers, json=body)
+        try:
+            async with httpx.AsyncClient(timeout=90.0) as client:
+                resp = await client.post(url, headers=headers, json=body)
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Gemini API 网络连接失败 ({exc.__class__.__name__})，请检查网络或 GEMINI_BASE_URL",
+            )
         if resp.status_code >= 400:
             raise HTTPException(status_code=502, detail=f"Gemini API 请求失败 ({resp.status_code}): {resp.text[:300]}")
         data = resp.json()
@@ -418,8 +425,14 @@ async def recognize_photo_via_api(
             ],
         }
         headers = {"Authorization": f"Bearer {settings.openai_api_key}"}
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(url, headers=headers, json=body)
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(url, headers=headers, json=body)
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"OpenAI 兼容接口网络连接失败 ({exc.__class__.__name__})，请检查网络或 OPENAI_BASE_URL",
+            )
         if resp.status_code >= 400:
             raise HTTPException(status_code=502, detail=f"OpenAI 兼容接口请求失败 ({resp.status_code}): {resp.text[:300]}")
         data = resp.json()

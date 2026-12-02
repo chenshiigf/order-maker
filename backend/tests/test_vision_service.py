@@ -1,5 +1,18 @@
+import asyncio
+import httpx
+import pytest
+from fastapi import HTTPException
+from PIL import Image
+
+from app.config import Settings
 from app.models import BBox, PhotoMeta
-from app.services.vision_service import _extract_interaction_text, build_prompt, parse_ai_items, parse_number
+from app.services.vision_service import (
+    _extract_interaction_text,
+    build_prompt,
+    parse_ai_items,
+    parse_number,
+    recognize_photo_via_api,
+)
 
 
 def _photos() -> list[PhotoMeta]:
@@ -159,3 +172,62 @@ def test_extract_interaction_text():
         ],
     }
     assert _extract_interaction_text(payload) == '{"items": []}'
+
+
+def _make_dummy_jpeg(tmp_path) -> object:
+    img_path = tmp_path / "sample.jpg"
+    Image.new("RGB", (64, 64), color=(200, 180, 160)).save(img_path, format="JPEG")
+    return img_path
+
+
+def test_gemini_custom_base_url_and_empty_fallback(monkeypatch, tmp_path):
+    img_path = _make_dummy_jpeg(tmp_path)
+    photo = _photos()[0]
+    called_urls: list[str] = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {
+                "output_text": '{"photo_index": 1, "item_no": "M26-1", "box_2d": [100, 200, 600, 700]}'
+            }
+
+    async def fake_post(self, url, headers=None, json=None):
+        called_urls.append(url)
+        return FakeResponse()
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+    custom_settings = Settings(
+        gemini_api_key="test-key",
+        gemini_base_url="https://order-maker.chenwanbo.com/",
+        mock_ai=False,
+    )
+    items, _ = asyncio.run(recognize_photo_via_api(img_path, photo, custom_settings))
+    assert len(items) == 1
+    assert called_urls[-1] == "https://order-maker.chenwanbo.com/v1beta/interactions"
+
+    fallback_settings = Settings(
+        gemini_api_key="test-key",
+        gemini_base_url="",
+        mock_ai=False,
+    )
+    asyncio.run(recognize_photo_via_api(img_path, photo, fallback_settings))
+    assert called_urls[-1] == "https://generativelanguage.googleapis.com/v1beta/interactions"
+
+
+def test_gemini_network_error_returns_502(monkeypatch, tmp_path):
+    img_path = _make_dummy_jpeg(tmp_path)
+    photo = _photos()[0]
+
+    async def fake_post_timeout(self, url, headers=None, json=None):
+        raise httpx.ConnectTimeout("timeout")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post_timeout)
+
+    settings = Settings(gemini_api_key="test-key", mock_ai=False)
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(recognize_photo_via_api(img_path, photo, settings))
+    assert exc_info.value.status_code == 502
+    assert "GEMINI_BASE_URL" in exc_info.value.detail

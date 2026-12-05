@@ -6,6 +6,7 @@ from PIL import Image
 
 from app.config import Settings
 from app.models import BBox, PhotoMeta
+from app.services import vision_service
 from app.services.vision_service import (
     _extract_interaction_text,
     build_prompt,
@@ -220,10 +221,14 @@ def test_gemini_custom_base_url_and_empty_fallback(monkeypatch, tmp_path):
 def test_gemini_network_error_returns_502(monkeypatch, tmp_path):
     img_path = _make_dummy_jpeg(tmp_path)
     photo = _photos()[0]
+    attempts = 0
 
     async def fake_post_timeout(self, url, headers=None, json=None):
+        nonlocal attempts
+        attempts += 1
         raise httpx.ConnectTimeout("timeout")
 
+    monkeypatch.setattr(vision_service, "_RETRY_DELAY_SEC", 0)
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post_timeout)
 
     settings = Settings(gemini_api_key="test-key", mock_ai=False)
@@ -231,3 +236,34 @@ def test_gemini_network_error_returns_502(monkeypatch, tmp_path):
         asyncio.run(recognize_photo_via_api(img_path, photo, settings))
     assert exc_info.value.status_code == 502
     assert "GEMINI_BASE_URL" in exc_info.value.detail
+    assert attempts == 2
+
+
+def test_gemini_retries_once_on_timeout_then_succeeds(monkeypatch, tmp_path):
+    img_path = _make_dummy_jpeg(tmp_path)
+    photo = _photos()[0]
+    attempts = 0
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {
+                "output_text": '{"photo_index": 1, "item_no": "M26-9", "box_2d": [100, 200, 600, 700]}'
+            }
+
+    async def fake_post_flaky(self, url, headers=None, json=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.ReadTimeout("read timeout")
+        return FakeResponse()
+
+    monkeypatch.setattr(vision_service, "_RETRY_DELAY_SEC", 0)
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post_flaky)
+
+    settings = Settings(gemini_api_key="test-key", mock_ai=False)
+    items, _ = asyncio.run(recognize_photo_via_api(img_path, photo, settings))
+    assert len(items) == 1
+    assert items[0]["item_no"] == "M26-9"
+    assert attempts == 2

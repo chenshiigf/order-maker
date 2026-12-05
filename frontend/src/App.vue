@@ -475,17 +475,25 @@ async function handleRecognizeAll() {
   recognizing.value = true
   recognizeDone.value = 0
   const orderedSlots = new Map()
+  const failedIndices = []
+  let lastError = ''
   const queue = [...photos.value]
   const concurrency = 2
 
   async function worker() {
     while (queue.length) {
       const photo = queue.shift()
-      const res = await api.recognizePhoto(sessionId.value, photo.photo_id, {
-        cropMode: cropMode.value,
-      })
-      orderedSlots.set(photo.photo_index, res.items || [])
-      recognizeDone.value += 1
+      try {
+        const res = await api.recognizePhoto(sessionId.value, photo.photo_id, {
+          cropMode: cropMode.value,
+        })
+        orderedSlots.set(photo.photo_index, res.items || [])
+      } catch (err) {
+        failedIndices.push(photo.photo_index)
+        lastError = err.message || '识别失败'
+      } finally {
+        recognizeDone.value += 1
+      }
     }
   }
 
@@ -494,10 +502,15 @@ async function handleRecognizeAll() {
     const merged = [...photos.value]
       .sort((a, b) => a.photo_index - b.photo_index)
       .flatMap((p) => orderedSlots.get(p.photo_index) || [])
-    items.value.push(...merged)
-    notify(`识别完成，共 ${merged.length} 条`)
-  } catch (err) {
-    notify(err.message, 'error')
+    if (merged.length) {
+      items.value.push(...merged)
+    }
+    if (failedIndices.length) {
+      failedIndices.sort((a, b) => a - b)
+      notify(`已识别 ${merged.length} 条；第 ${failedIndices.join('、')} 张失败（${lastError}），可重试或手动补录`, 'error')
+    } else {
+      notify(`识别完成，共 ${merged.length} 条`)
+    }
   } finally {
     recognizing.value = false
   }

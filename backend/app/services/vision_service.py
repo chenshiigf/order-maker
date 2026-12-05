@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import uuid
@@ -342,6 +343,38 @@ def _extract_interaction_text(data: dict) -> str:
     return result
 
 
+_RETRY_DELAY_SEC = 2.0
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
+
+async def _post_json_with_retry(
+    url: str,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    timeout: float,
+    label: str,
+    config_hint: str,
+) -> httpx.Response:
+    """POST JSON payload and retry once after a short delay on transient network or 5xx/429 errors."""
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.post(url, headers=headers, json=body)
+        except httpx.HTTPError as exc:
+            if attempt == 0:
+                await asyncio.sleep(_RETRY_DELAY_SEC)
+                continue
+            raise HTTPException(
+                status_code=502,
+                detail=f"{label} 网络连接失败 ({exc.__class__.__name__})，请检查网络或 {config_hint}",
+            )
+        if resp.status_code in _RETRYABLE_STATUS_CODES and attempt == 0:
+            await asyncio.sleep(_RETRY_DELAY_SEC)
+            continue
+        return resp
+    raise AssertionError("unreachable")
+
+
 async def recognize_photo_via_api(
     img_path: Path,
     photo: PhotoMeta,
@@ -391,22 +424,22 @@ async def recognize_photo_via_api(
             "x-goog-api-key": settings.gemini_api_key,
             "Content-Type": "application/json",
         }
-        try:
-            async with httpx.AsyncClient(timeout=90.0) as client:
-                resp = await client.post(url, headers=headers, json=body)
-        except httpx.HTTPError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Gemini API 网络连接失败 ({exc.__class__.__name__})，请检查网络或 GEMINI_BASE_URL",
-            )
+        resp = await _post_json_with_retry(
+            url,
+            headers,
+            body,
+            timeout=90.0,
+            label="Gemini API",
+            config_hint="GEMINI_BASE_URL",
+        )
         if resp.status_code >= 400:
             raise HTTPException(status_code=502, detail=f"Gemini API 请求失败 ({resp.status_code}): {resp.text[:300]}")
         data = resp.json()
         try:
             text = _extract_interaction_text(data)
+            return parse_ai_items(text, [photo], coord_format="gemini_yx")
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise HTTPException(status_code=502, detail=f"Gemini 返回结构异常: {exc}")
-        return parse_ai_items(text, [photo], coord_format="gemini_yx")
+            raise HTTPException(status_code=502, detail=f"AI 返回解析失败: {exc}")
 
     if settings.openai_api_key:
         prompt = build_prompt([photo], target="chatgpt", single_object=True)
@@ -425,22 +458,22 @@ async def recognize_photo_via_api(
             ],
         }
         headers = {"Authorization": f"Bearer {settings.openai_api_key}"}
-        try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                resp = await client.post(url, headers=headers, json=body)
-        except httpx.HTTPError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"OpenAI 兼容接口网络连接失败 ({exc.__class__.__name__})，请检查网络或 OPENAI_BASE_URL",
-            )
+        resp = await _post_json_with_retry(
+            url,
+            headers,
+            body,
+            timeout=60.0,
+            label="OpenAI 兼容接口",
+            config_hint="OPENAI_BASE_URL",
+        )
         if resp.status_code >= 400:
             raise HTTPException(status_code=502, detail=f"OpenAI 兼容接口请求失败 ({resp.status_code}): {resp.text[:300]}")
         data = resp.json()
         try:
             text = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise HTTPException(status_code=502, detail=f"API 返回结构异常: {exc}")
-        return parse_ai_items(text, [photo], coord_format="auto")
+            return parse_ai_items(text, [photo], coord_format="auto")
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=f"AI 返回解析失败: {exc}")
 
     raise HTTPException(
         status_code=400,
